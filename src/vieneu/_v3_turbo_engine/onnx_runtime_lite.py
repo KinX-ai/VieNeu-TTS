@@ -34,7 +34,8 @@ from typing import Generator, List, Optional, Tuple, Union
 import numpy as np
 
 from .rep_history import DEFAULT_REP_WINDOW, RepetitionHistory
-from vieneu_utils.core_utils import (BABBLE_MAX_RETRIES, babble_suspect, babble_prefer, babble_log_line, CODEC_SAMPLES_PER_FRAME, pad_to_codec_frame)
+from vieneu_utils.core_utils import (BABBLE_MAX_RETRIES, babble_suspect, babble_prefer, babble_log_line, CODEC_SAMPLES_PER_FRAME, pad_to_codec_frame,
+                                     warn_ref_duration)
 import logging
 
 _V3_REPO = "pnnbao-ump/VieNeu-TTS-v3-Turbo"
@@ -51,6 +52,7 @@ _CODEC_FILES = [
 ]
 _MAX_REF_SECONDS = 8.0
 _STREAM_LEADIN_FRAMES = 4
+_DECODE_WINDOW = 25         # frames per streaming-codec call in _decode_codes (#241)
 
 
 class _Dev:
@@ -368,6 +370,7 @@ class OnnxV3LiteEngine:
                           ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         """Enroll a voice: trim → optional denoise → ``(speaker_emb, ref_codes)``."""
         wav, sr = self._load_mono(ref_audio, sr)                    # (n,) float32
+        warn_ref_duration(wav.shape[-1], sr, max_seconds, logging.getLogger("Vieneu.V3Turbo.ONNX"))
         if wav.shape[-1] > int(max_seconds * sr):
             wav = wav[: int(max_seconds * sr)]
         if denoise and self.denoiser is not None:
@@ -586,6 +589,14 @@ class OnnxV3LiteEngine:
 
     # ── codec (MOSS ONNX) ──────────────────────────────────────────────────────
     def _decode_codes(self, codes: np.ndarray) -> np.ndarray:
+        # Prefer the streaming decoder in 25-frame windows: bit-exact to decode_full,
+        # but decode_full's memory grows much faster than the audio and ONNX Runtime
+        # keeps it after the call (30 s of audio: 9.4 GB vs 1.45 GB, and slower). #241
+        if self.sess_codec_step is not None and self._codec_stream_spec is not None and len(codes):
+            c = np.asarray(codes)
+            state = self._stream_new_state()
+            return np.concatenate([self._stream_decode(c[i:i + _DECODE_WINDOW], state)
+                                   for i in range(0, len(c), _DECODE_WINDOW)])
         c = np.asarray(codes, dtype=np.int32)[None]                # (1, T, n_vq) — codec wants int32
         lens = np.array([c.shape[1]], dtype=np.int32)
         out = self.sess_codec_dec.run(None, {"audio_codes": c, "audio_code_lengths": lens})
